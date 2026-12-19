@@ -1,56 +1,108 @@
 name: release
+
 on:
   release:
     types: [created]
 
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   releases-matrix:
-    name: Release Go Binary
-    runs-on: ubuntu-latest
+    name: Release Go Binary (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
     strategy:
+      fail-fast: false
       matrix:
         goos: [linux, windows, darwin]
         goarch: [amd64, arm64]
+    env:
+      VERSION: ${{ github.ref_name }}
+      GIT_COMMIT: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v6
-      - name: Set VERSION env
-        run: echo VERSION=$(echo ${GITHUB_REF} | rev | cut -d'/' -f 1 | rev ) >> ${GITHUB_ENV}
-      - uses: wangyoucao577/go-release-action@v1.55
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          github_token: ${{ secrets.GPL2ASM_TOKEN }}
-          goos: ${{ matrix.goos }}
-          goarch: ${{ matrix.goarch }}
-          goversion: "1.25.6"
-          pre_command: export CGO_ENABLED=0
-          build_flags: -v
-          ldflags: -X 'main.version=${{env.VERSION}}' -X 'main.gitCommit=${{ github.sha }}'
-          extra_files: LICENSE README.md
-          retry: 10
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build and package
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+
+          asset="gpl2asm-${VERSION}-${GOOS}-${GOARCH}"
+          ext=""
+          if [[ "${GOOS}" == "windows" ]]; then
+            ext=".exe"
+          fi
+
+          mkdir -p package dist
+          go build -trimpath -v \
+            -ldflags="-X 'main.version=${VERSION}' -X 'main.gitCommit=${GIT_COMMIT}'" \
+            -o "package/gpl2asm${ext}" .
+          cp LICENSE README.md package/
+
+          if [[ "${GOOS}" == "windows" ]]; then
+            (cd package && zip -q -r "../dist/${asset}.zip" LICENSE README.md "gpl2asm${ext}")
+            asset_path="dist/${asset}.zip"
+          else
+            (cd package && tar -czf "../dist/${asset}.tar.gz" LICENSE README.md "gpl2asm${ext}")
+            asset_path="dist/${asset}.tar.gz"
+          fi
+
+          (cd dist && md5sum "$(basename "${asset_path}")" | awk '{print $1}' > "$(basename "${asset_path}").md5")
+
+          echo "ASSET_PATH=${asset_path}" >> "${GITHUB_ENV}"
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release upload "${VERSION}" "${ASSET_PATH}" "${ASSET_PATH}.md5" --clobber
 
   docker:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ github.ref_name }}
+      GIT_COMMIT: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v6
-      - name: Set VERSION env
-        run: echo VERSION=$(echo ${GITHUB_REF} | rev | cut -d'/' -f 1 | rev ) >> ${GITHUB_ENV}
-      - name: Publish to Github Registry
-        uses: elgohr/Publish-Docker-Github-Action@v5
-        env:
-          VERSION: ${{ env.VERSION }}
-          GIT_COMMIT: ${{ github.sha }}
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Publish to GitHub Registry
+        uses: elgohr/Publish-Docker-Github-Action@1c2f28ccd9476e8a936ac9a1f287405504c93304 # v5
         with:
           name: laghoule/gpl2asm
           username: ${{ github.actor }}
-          password: ${{ secrets.gpl2asm_TOKEN }}
+          password: ${{ github.token }}
           buildargs: VERSION, GIT_COMMIT
           registry: ghcr.io
           tags: "latest,${{ env.VERSION }}"
           tag_semver: true
+
       - name: Publish to Docker Registry
-        uses: elgohr/Publish-Docker-Github-Action@v5
+        uses: elgohr/Publish-Docker-Github-Action@1c2f28ccd9476e8a936ac9a1f287405504c93304 # v5
         env:
-          VERSION: ${{ env.VERSION }}
-          GIT_COMMIT: ${{ github.sha }}
           GIT_REF: ${{ github.ref }}
         with:
           name: laghoule/gpl2asm
